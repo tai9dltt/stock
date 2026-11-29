@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, computed, defineAsyncComponent, nextTick } from 'vue';
-import { useRoute } from 'vue-router';
+import { ref, watch, onMounted, onBeforeUnmount, computed, defineAsyncComponent, nextTick } from 'vue';
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
 import type { ComponentPublicInstance } from 'vue';
 import { detectStockType, STOCK_PROFILES } from '~/spreadsheet/profiles';
 import type { InputFieldName } from '~/constants/spreadJsConstants';
@@ -18,6 +18,8 @@ const GcSpreadSheets = defineAsyncComponent(() =>
 interface TradingNoteInstance extends ComponentPublicInstance {
   setValues: (data: Partial<Omit<TradingPlan, 'noteHtml'>>) => void;
   getTradingData: () => TradingPlan;
+  markSaved: (plan?: TradingPlan) => void;
+  hasChanges: () => boolean;
 }
 
 const route = useRoute();
@@ -26,7 +28,7 @@ const stockSymbol = computed(
 );
 
 const analysis = useStockAnalysis(stockSymbol);
-const { state, savedAnalysis, isLoading } = analysis;
+const { state, savedAnalysis, isLoading, isPriceLoading, loadError } = analysis;
 const sheet = useAnalysisSheet();
 const toast = useToast();
 
@@ -195,8 +197,15 @@ sheet.onTableEdited(({ peValues, sharesPerQuarter, sensitivityGrowths }) => sync
 
 // ============ ACTIONS ============
 
+/** Live price after the stored figures are shown; the sheet follows it */
+const refreshPrice = async () => {
+  if (await analysis.loadLivePrice()) renderSheet();
+};
+
 const loadAnalysis = async () => {
   await analysis.load();
+  // The page body appears once a stock that failed to open loads
+  await nextTick();
   const saved = savedAnalysis.value;
   if (saved && tradingNoteRef.value) {
     tradingNoteRef.value.setValues({
@@ -205,11 +214,14 @@ const loadAnalysis = async () => {
       stopLoss: saved.stopLoss,
     });
   }
+  void refreshPrice();
 };
 
 // New figures; unsaved assumptions and trading plan stay as they are
 const refreshData = async () => {
-  if (await analysis.crawl()) await analysis.load({ keepInputs: true });
+  if (!(await analysis.crawl())) return;
+  await analysis.load({ keepInputs: true });
+  void refreshPrice();
 };
 
 const addYear = () => {
@@ -277,15 +289,44 @@ const secondaryActions = computed(() => [
 ]);
 
 const handleGlobalSave = async () => {
-  if (!tradingNoteRef.value) return;
-  if (await analysis.save(tradingNoteRef.value.getTradingData(), sheet.readEdits())) journalReloadKey.value++;
+  const note = tradingNoteRef.value;
+  if (!note) return;
+  const plan = note.getTradingData();
+  if (await analysis.save(plan, sheet.readEdits())) {
+    note.markSaved(plan);
+    journalReloadKey.value++;
+  }
+};
+
+// ============ UNSAVED CHANGES ============
+
+const hasUnsavedChanges = () => analysis.hasUnsavedChanges() || !!tradingNoteRef.value?.hasChanges();
+
+const confirmLeave = () =>
+  !hasUnsavedChanges()
+  || window.confirm('Có thay đổi chưa lưu (giả định, bảng tính, kế hoạch giao dịch hoặc ghi chú). Rời trang và bỏ các thay đổi này?');
+onBeforeRouteLeave(confirmLeave);
+// Another stock opened from the header: same page, other symbol
+onBeforeRouteUpdate(confirmLeave);
+
+// Reload or closing the tab: the browser asks, with its own text
+const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+  if (!hasUnsavedChanges()) return;
+  event.preventDefault();
+  // Browsers that only look at returnValue
+  event.returnValue = true;
 };
 
 // ============ LIFECYCLE ============
 
 onMounted(async () => {
+  window.addEventListener('beforeunload', warnBeforeUnload);
   if (stockSymbol.value) await loadAnalysis();
   preloadGoogleCharts();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', warnBeforeUnload);
 });
 
 watch(stockSymbol, (val) => {
@@ -299,133 +340,152 @@ useHead({
 
 <template>
   <div class="analysis-page max-w-screen-2xl mx-auto px-3 md:px-4 py-4 md:py-6">
-    <AnalysisStockSummaryBar
-      :symbol="stockSymbol"
-      :stock-type="stockType"
-      :figures="summary"
-      :price-date="state.tradingDate"
-      :loading="isLoading"
+    <!-- Not on Vietstock (mistyped symbol) or the server could not load it -->
+    <section
+      v-if="loadError"
+      class="flex flex-col items-center text-center py-16 px-4 rounded-xl border border-dashed border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900"
     >
-      <template #tabs>
-        <div class="flex items-center gap-2">
-          <UTabs
-            v-model="activeTab"
-            :items="tabItems"
-            :content="false"
-            variant="link"
-            size="md"
-            :ui="{
-              root: 'w-auto',
-              list: 'border-none p-0 gap-1 w-auto',
-              // Underline drawn inside the tab, so the card edge does not cut it
-              indicator: 'hidden',
-              trigger: [
-                'cursor-pointer px-4 py-3 rounded-t-lg text-sm font-medium text-gray-600 dark:text-gray-400',
-                'hover:bg-gray-50 hover:text-gray-900 dark:hover:bg-gray-800 dark:hover:text-white',
-                'data-[state=active]:font-semibold data-[state=active]:bg-primary-50 dark:data-[state=active]:bg-primary-950/40',
-                'data-[state=active]:shadow-[inset_0_-3px_0_var(--ui-primary)]',
-              ].join(' '),
-              leadingIcon: 'size-5',
-            }"
-          />
-          <!-- Assumptions form: hidden until asked for (sheet tab only) -->
-          <UButton
-            v-if="activeTab === '0'"
-            :icon="showAssumptions ? 'i-lucide-chevron-up' : 'i-lucide-sliders-horizontal'"
-            :color="showAssumptions ? 'primary' : 'neutral'"
-            :variant="showAssumptions ? 'soft' : 'ghost'"
-            :aria-expanded="showAssumptions"
-            aria-controls="assumptions-form"
-            title="Hiện / ẩn giả định dự phóng và định giá"
-            class="ml-auto shrink-0"
-            @click="() => { showAssumptions = !showAssumptions }"
-          >
-            Giả định
-          </UButton>
-        </div>
-      </template>
-    </AnalysisStockSummaryBar>
-
-    <main class="page-content space-y-6 mt-4">
-      <AnalysisAssumptionsForm
-        v-show="activeTab === '0' && showAssumptions"
-        id="assumptions-form"
-        :key="formKey"
-        :values="assumptionValues"
-        :labels="profile.inputLabels"
-        :notes="profile.inputNotes"
-        :override-counts="overrideCounts"
-        @apply="applyAssumptions"
-        @reset-overrides="resetOverrides"
-        @regenerate-pe="regeneratePe"
-      />
-
-      <!-- SpreadJS Area -->
-      <UCard v-show="activeTab === '0'" class="overflow-hidden" :ui="{ body: 'p-2 sm:p-3' }">
-        <ClientOnly>
-          <div class="h-[700px] w-full">
-            <GcSpreadSheets
-              class="h-full w-full"
-              @workbook-initialized="initWorkbook"
-            />
-          </div>
-        </ClientOnly>
-      </UCard>
-
-      <!-- Chart View -->
-      <UCard v-if="chartTabOpened" v-show="activeTab === '1'" :ui="{ body: 'p-2 sm:p-3' }">
-        <AnalysisChartView
-          :quarterly-data="state.quarterlyData"
-          :annual-data="state.annualData"
-          :stock-type="stockType"
-        />
-      </UCard>
-
-      <!-- Forecast journal -->
-      <UCard v-if="journalOpened" v-show="activeTab === '2'" :ui="{ body: 'p-3 sm:p-4' }">
-        <AnalysisForecastJournal
-          :symbol="stockSymbol"
-          :stock-type="stockType"
-          :quarterly-data="state.quarterlyData"
-          :reload-key="journalReloadKey"
-        />
-      </UCard>
-
-      <!-- Trading Note -->
-      <UCard :ui="{ body: 'p-3 sm:p-4' }">
-        <AnalysisTradingNote
-          ref="tradingNoteRef"
-          :note-html="noteHtml"
-        />
-      </UCard>
-    </main>
-
-    <!-- Fixed bottom bar: secondary actions on the left (icons only on phones), save on the right -->
-    <div
-      class="fixed bottom-0 left-0 right-0 z-100 bg-white/90 dark:bg-gray-900/90 backdrop-blur-md border-t border-gray-200 dark:border-gray-800 py-3 flex justify-center"
-    >
-      <div class="w-full max-w-screen-2xl flex items-center justify-between gap-2 px-3 md:px-4">
-        <div class="flex gap-1 sm:gap-2">
-          <UButton
-            v-for="action in secondaryActions"
-            :key="action.label"
-            color="neutral"
-            variant="outline"
-            :icon="action.icon"
-            :loading="action.loading"
-            :aria-label="action.label"
-            :title="action.title"
-            @click="action.onClick"
-          >
-            <span class="hidden sm:inline">{{ action.label }}</span>
-          </UButton>
-        </div>
-
-        <UButton color="primary" icon="i-lucide-save" class="px-4" @click="handleGlobalSave">
-          Lưu
-        </UButton>
+      <span class="flex items-center justify-center size-12 rounded-full bg-amber-50 dark:bg-amber-950 mb-4">
+        <UIcon name="i-lucide-file-question" class="size-6 text-amber-600" />
+      </span>
+      <h1 class="text-lg font-semibold text-gray-900 dark:text-white">Không mở được {{ stockSymbol }}</h1>
+      <p class="text-sm text-gray-500 dark:text-gray-400 mt-1 mb-6 max-w-md">{{ loadError }}</p>
+      <div class="flex gap-2">
+        <UButton to="/analysis" color="neutral" variant="outline" icon="i-lucide-arrow-left">Về danh sách</UButton>
+        <UButton icon="i-lucide-refresh-cw" @click="loadAnalysis">Thử lại</UButton>
       </div>
-    </div>
+    </section>
+
+    <template v-else>
+      <AnalysisStockSummaryBar
+        :symbol="stockSymbol"
+        :stock-type="stockType"
+        :figures="summary"
+        :price-date="state.tradingDate"
+        :loading="isLoading"
+        :price-updating="isPriceLoading"
+      >
+        <template #tabs>
+          <div class="flex items-center gap-2">
+            <UTabs
+              v-model="activeTab"
+              :items="tabItems"
+              :content="false"
+              variant="link"
+              size="md"
+              :ui="{
+                root: 'w-auto',
+                list: 'border-none p-0 gap-1 w-auto',
+                // Underline drawn inside the tab, so the card edge does not cut it
+                indicator: 'hidden',
+                trigger: [
+                  'cursor-pointer px-4 py-3 rounded-t-lg text-sm font-medium text-gray-600 dark:text-gray-400',
+                  'hover:bg-gray-50 hover:text-gray-900 dark:hover:bg-gray-800 dark:hover:text-white',
+                  'data-[state=active]:font-semibold data-[state=active]:bg-primary-50 dark:data-[state=active]:bg-primary-950/40',
+                  'data-[state=active]:shadow-[inset_0_-3px_0_var(--ui-primary)]',
+                ].join(' '),
+                leadingIcon: 'size-5',
+              }"
+            />
+            <!-- Assumptions form: hidden until asked for (sheet tab only) -->
+            <UButton
+              v-if="activeTab === '0'"
+              :icon="showAssumptions ? 'i-lucide-chevron-up' : 'i-lucide-sliders-horizontal'"
+              :color="showAssumptions ? 'primary' : 'neutral'"
+              :variant="showAssumptions ? 'soft' : 'ghost'"
+              :aria-expanded="showAssumptions"
+              aria-controls="assumptions-form"
+              title="Hiện / ẩn giả định dự phóng và định giá"
+              class="ml-auto shrink-0"
+              @click="() => { showAssumptions = !showAssumptions }"
+            >
+              Giả định
+            </UButton>
+          </div>
+        </template>
+      </AnalysisStockSummaryBar>
+
+      <main class="page-content space-y-6 mt-4">
+        <AnalysisAssumptionsForm
+          v-show="activeTab === '0' && showAssumptions"
+          id="assumptions-form"
+          :key="formKey"
+          :values="assumptionValues"
+          :labels="profile.inputLabels"
+          :notes="profile.inputNotes"
+          :override-counts="overrideCounts"
+          @apply="applyAssumptions"
+          @reset-overrides="resetOverrides"
+          @regenerate-pe="regeneratePe"
+        />
+
+        <!-- SpreadJS Area -->
+        <UCard v-show="activeTab === '0'" class="overflow-hidden" :ui="{ body: 'p-2 sm:p-3' }">
+          <ClientOnly>
+            <div class="h-[700px] w-full">
+              <GcSpreadSheets
+                class="h-full w-full"
+                @workbook-initialized="initWorkbook"
+              />
+            </div>
+          </ClientOnly>
+        </UCard>
+
+        <!-- Chart View -->
+        <UCard v-if="chartTabOpened" v-show="activeTab === '1'" :ui="{ body: 'p-2 sm:p-3' }">
+          <AnalysisChartView
+            :quarterly-data="state.quarterlyData"
+            :annual-data="state.annualData"
+            :stock-type="stockType"
+          />
+        </UCard>
+
+        <!-- Forecast journal -->
+        <UCard v-if="journalOpened" v-show="activeTab === '2'" :ui="{ body: 'p-3 sm:p-4' }">
+          <AnalysisForecastJournal
+            :symbol="stockSymbol"
+            :stock-type="stockType"
+            :quarterly-data="state.quarterlyData"
+            :reload-key="journalReloadKey"
+          />
+        </UCard>
+
+        <!-- Trading Note -->
+        <UCard :ui="{ body: 'p-3 sm:p-4' }">
+          <AnalysisTradingNote
+            ref="tradingNoteRef"
+            :note-html="noteHtml"
+          />
+        </UCard>
+      </main>
+
+      <!-- Fixed bottom bar: secondary actions on the left (icons only on phones), save on the right -->
+      <div
+        class="fixed bottom-0 left-0 right-0 z-100 bg-white/90 dark:bg-gray-900/90 backdrop-blur-md border-t border-gray-200 dark:border-gray-800 py-3 flex justify-center"
+      >
+        <div class="w-full max-w-screen-2xl flex items-center justify-between gap-2 px-3 md:px-4">
+          <div class="flex gap-1 sm:gap-2">
+            <UButton
+              v-for="action in secondaryActions"
+              :key="action.label"
+              color="neutral"
+              variant="outline"
+              :icon="action.icon"
+              :loading="action.loading"
+              :aria-label="action.label"
+              :title="action.title"
+              @click="action.onClick"
+            >
+              <span class="hidden sm:inline">{{ action.label }}</span>
+            </UButton>
+          </div>
+
+          <UButton color="primary" icon="i-lucide-save" class="px-4" @click="handleGlobalSave">
+            Lưu
+          </UButton>
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 

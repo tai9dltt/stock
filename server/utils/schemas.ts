@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod'
+import { NOTE_MAX_BYTES } from '#shared/limits'
 
 /** Stock symbol, normalized to upper case (e.g. "fpt " → "FPT") */
 export const symbolSchema = z
@@ -56,7 +57,10 @@ export const saveBodySchema = z.object({
   entryPrice: nullableNumber,
   targetPrice: nullableNumber,
   stopLoss: nullableNumber,
-  noteHtml: z.string().max(1_000_000).nullable().optional(),
+  // Pasted images are part of the HTML (shrunk by the page before inserting)
+  noteHtml: z.string()
+    .refine(html => Buffer.byteLength(html, 'utf8') <= NOTE_MAX_BYTES, 'Note is larger than the note_html column holds')
+    .nullable().optional(),
 })
 
 export const vietstockLoginBodySchema = z.object({

@@ -306,15 +306,7 @@ export function buildAnalysisState(
     if (snapshot.tradingDate) state.tradingDate = snapshot.tradingDate;
   }
 
-  if (tradingInfo) {
-    if (tradingInfo.lastPrice) {
-      state.currentPrice = tradingInfo.lastPrice;
-      state.tradingDate = today;
-    }
-    if (tradingInfo.outstandingShares) state.outstandingShares = tradingInfo.outstandingShares;
-    if (tradingInfo.min52W) state.min52W = tradingInfo.min52W;
-    if (tradingInfo.max52W) state.max52W = tradingInfo.max52W;
-  }
+  Object.assign(state, liveMarketFields(tradingInfo, today));
 
   const saved = data.analysis;
   if (saved) {
@@ -353,6 +345,22 @@ export function buildAnalysisState(
   if (overrides) state.quarterlyData.outstandingShares = overrides;
 
   return state;
+}
+
+export type MarketFields = Partial<Pick<AnalysisSheetData, 'currentPrice' | 'tradingDate' | 'outstandingShares' | 'min52W' | 'max52W'>>;
+
+/** What the live trading info replaces in the state; figures Vietstock left out (0) are not included */
+export function liveMarketFields(tradingInfo: TradingInfo | null | undefined, today: string): MarketFields {
+  const fields: MarketFields = {};
+  if (!tradingInfo) return fields;
+  if (tradingInfo.lastPrice) {
+    fields.currentPrice = tradingInfo.lastPrice;
+    fields.tradingDate = today;
+  }
+  if (tradingInfo.outstandingShares) fields.outstandingShares = tradingInfo.outstandingShares;
+  if (tradingInfo.min52W) fields.min52W = tradingInfo.min52W;
+  if (tradingInfo.max52W) fields.max52W = tradingInfo.max52W;
+  return fields;
 }
 
 /**

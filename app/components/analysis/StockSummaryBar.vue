@@ -9,6 +9,8 @@ const props = defineProps<{
   figures: StockSummaryFigures;
   priceDate: string;
   loading?: boolean;
+  /** The stored price is shown while the live one is fetched */
+  priceUpdating?: boolean;
 }>();
 
 const TYPE_LABEL: Record<StockType, string> = {
@@ -47,8 +49,12 @@ const metrics = computed(() => {
             <h1 class="text-2xl font-bold text-gray-900 dark:text-white">{{ symbol }}</h1>
             <UBadge color="neutral" variant="subtle" size="sm">{{ TYPE_LABEL[stockType] }}</UBadge>
           </div>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+          <p class="flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400 mt-1">
             Giá ngày {{ formatDate(priceDate) }}
+            <span v-if="priceUpdating" class="inline-flex items-center gap-1" role="status">
+              <UIcon name="i-lucide-loader-2" class="size-3 animate-spin" />
+              đang lấy giá mới
+            </span>
           </p>
         </div>
         <div class="text-right lg:text-left">

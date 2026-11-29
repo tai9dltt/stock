@@ -51,7 +51,10 @@ export async function crawlStock(rawSymbol: string, options: CrawlOptions = {}):
   for (const term of terms) {
     const pages = await fetchFinanceInfoPages(symbol, term, term === 'quarter' ? quarterPages : yearPages)
     if (pages.length === 0) {
-      throw new CrawlNoDataError(`No ${term} data returned from Vietstock for ${symbol}`)
+      // Shown to the user, usually for a mistyped symbol
+      throw new CrawlNoDataError(
+        `Vietstock không có báo cáo tài chính ${term === 'quarter' ? 'quý' : 'năm'} của mã ${symbol}. Kiểm tra lại mã cổ phiếu.`
+      )
     }
 
     const data = parseFinanceInfoPages(term, pages)

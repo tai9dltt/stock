@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { NOTE_MAX_BYTES } from '#shared/limits'
 import { crawlBodySchema, saveBodySchema, symbolSchema } from '../../server/utils/schemas'
 
 describe('symbolSchema', () => {
@@ -34,6 +35,14 @@ describe('saveBodySchema', () => {
       noteHtml: '<p>note</p>',
     })
     expect(result.success).toBe(true)
+  })
+
+  it('accepts notes with pasted images up to what the column holds, counted in bytes', () => {
+    const withImages = `<p><img src="data:image/webp;base64,${'A'.repeat(3_000_000)}"></p>`
+    expect(saveBodySchema.safeParse({ symbol: 'FPT', noteHtml: withImages }).success).toBe(true)
+    // "ố" takes 3 bytes in UTF-8
+    const tooLarge = 'ố'.repeat(Math.ceil(NOTE_MAX_BYTES / 3) + 1)
+    expect(saveBodySchema.safeParse({ symbol: 'FPT', noteHtml: tooLarge }).success).toBe(false)
   })
 
   it('rejects non-numeric prices', () => {

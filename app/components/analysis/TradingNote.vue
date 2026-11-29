@@ -2,12 +2,16 @@
 import { useEditor, EditorContent } from '@tiptap/vue-3';
 import StarterKit from '@tiptap/starter-kit';
 import ImageResize from 'tiptap-extension-resize-image';
+import type { TradingPlan } from '~/composables/useStockDataTransform';
 import { formatPercent } from '~/utils/format';
+import { imageFiles, noteImageSource } from '~/utils/noteImage';
 
 // Props
 const props = defineProps<{
   noteHtml?: string;
 }>();
+
+const toast = useToast();
 
 // Trading plan inputs
 const entryPrice = ref<number | null>(null);
@@ -17,6 +21,25 @@ const stopLoss = ref<number | null>(null);
 // Collapse/expand state (default: collapsed)
 const isTradingPlanExpanded = ref(false);
 const isNotesExpanded = ref(false);
+
+/** Insert images, shrunk, at a position (a drop) or else at the cursor */
+const insertImages = async (files: File[], position?: number) => {
+  if (files.length === 0) return;
+  try {
+    const sources = await Promise.all(files.map(noteImageSource));
+    const chain = editor.value?.chain().focus();
+    if (!chain) return;
+    if (position !== undefined) chain.setTextSelection(position);
+    for (const src of sources) chain.setImage({ src });
+    chain.run();
+  } catch (error) {
+    toast.add({
+      title: 'Không chèn được ảnh',
+      description: error instanceof Error ? error.message : String(error),
+      color: 'error',
+    });
+  }
+};
 
 // Tiptap editor
 const editor = useEditor({
@@ -32,40 +55,49 @@ const editor = useEditor({
       allowBase64: true,
     }),
   ],
+  // The note as the editor writes it is the one to compare edits with
+  onCreate: ({ editor: created }) => markSaved(planWith(created.getHTML())),
   editorProps: {
     attributes: {
       class:
         'prose prose-sm dark:prose-invert max-w-none focus:outline-none min-h-[200px] p-4',
     },
-    handlePaste: (view, event) => {
-      const items = event.clipboardData?.items;
-      if (items) {
-        for (const item of Array.from(items)) {
-          if (item.type.startsWith('image/')) {
-            const file = item.getAsFile();
-            if (file) {
-              const reader = new FileReader();
-              reader.onload = (e) => {
-                const base64 = e.target?.result as string;
-                editor.value?.chain().focus().setImage({ src: base64 }).run();
-              };
-              reader.readAsDataURL(file);
-              return true; // Prevent default paste
-            }
-          }
-        }
-      }
-      return false; // Continue with default paste for non-images
+    handlePaste: (_view, event) => {
+      // Cells copied from Excel or Word also come as a picture: text wins there
+      if (event.clipboardData?.getData('text/plain')) return false;
+      const images = imageFiles(event.clipboardData?.files);
+      if (images.length === 0) return false;
+      insertImages(images);
+      return true;
+    },
+    handleDrop: (view, event, _slice, moved) => {
+      // Moving content inside the note
+      if (moved) return false;
+      const images = imageFiles(event.dataTransfer?.files);
+      if (images.length === 0) return false;
+      event.preventDefault();
+      insertImages(images, view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos);
+      return true;
     },
   },
 });
 
-// Watch for prop changes
+// "Chèn ảnh" button
+const imagePicker = ref<HTMLInputElement | null>(null);
+const pickImages = (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  insertImages(imageFiles(input.files));
+  // Picking the same file again still fires change
+  input.value = '';
+};
+
+// The saved note, once loaded
 watch(
   () => props.noteHtml,
   (newHtml) => {
     if (editor.value && newHtml && newHtml !== editor.value.getHTML()) {
       editor.value.commands.setContent(newHtml);
+      markSaved();
     }
   },
 );
@@ -95,23 +127,32 @@ const setValues = (data: {
   if (data.entryPrice !== undefined) entryPrice.value = data.entryPrice;
   if (data.targetPrice !== undefined) targetPrice.value = data.targetPrice;
   if (data.stopLoss !== undefined) stopLoss.value = data.stopLoss;
+  markSaved();
 };
 
 // A cleared number input holds '' (v-model.number keeps text it can't parse)
 const priceOrNull = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
 
+const planWith = (noteHtml: string): TradingPlan => ({
+  noteHtml,
+  entryPrice: priceOrNull(entryPrice.value),
+  targetPrice: priceOrNull(targetPrice.value),
+  stopLoss: priceOrNull(stopLoss.value),
+});
+
 // Get values for global save
-const getTradingData = () => {
-  return {
-    noteHtml: editor.value?.getHTML() || '',
-    entryPrice: priceOrNull(entryPrice.value),
-    targetPrice: priceOrNull(targetPrice.value),
-    stopLoss: priceOrNull(stopLoss.value),
-  };
+const getTradingData = (): TradingPlan => planWith(editor.value?.getHTML() || '');
+
+// The plan and note as loaded or last saved, to tell unsaved edits
+let savedPlan = '';
+/** After loading or saving: these values are the saved ones */
+const markSaved = (plan: TradingPlan = getTradingData()) => {
+  savedPlan = JSON.stringify(plan);
 };
+const hasChanges = () => !!editor.value && JSON.stringify(getTradingData()) !== savedPlan;
 
 // Expose methods
-defineExpose({ setValues, getTradingData });
+defineExpose({ setValues, getTradingData, markSaved, hasChanges });
 
 // Cleanup
 onBeforeUnmount(() => {
@@ -289,8 +330,18 @@ onBeforeUnmount(() => {
             variant="ghost"
             size="xs"
             icon="i-lucide-image"
-            title="Paste ảnh (Ctrl+V) hoặc kéo thả"
+            aria-label="Chèn ảnh"
+            title="Chèn ảnh (hoặc dán Ctrl+V, kéo thả vào ghi chú)"
+            @click="() => { imagePicker?.click() }"
           />
+          <input
+            ref="imagePicker"
+            type="file"
+            accept="image/*"
+            multiple
+            class="hidden"
+            @change="pickImages"
+          >
         </div>
 
         <!-- Editor Content -->
